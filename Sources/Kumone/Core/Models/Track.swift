@@ -54,6 +54,13 @@ struct Track: Codable, Hashable, Identifiable {
     let isCloud: Bool
     /// Some endpoints (cloudsearch, FM) embed the privilege in the track itself.
     let embeddedPrivilege: TrackPrivilege?
+    /// Set when this is a podcast episode (#133): the playable main song of
+    /// that program, under the program's own name, cover and length. Its
+    /// `artists` and `album` then name the host and the podcast, with id 0.
+    let programID: Int?
+    /// The podcast an episode belongs to (#133), when known: the page its
+    /// radio links open. Nil for songs.
+    let radioID: Int?
 
     var artistNames: String { artists.map(\.name).joined(separator: " / ") }
     var duration: TimeInterval { TimeInterval(durationMS) / 1000 }
@@ -66,6 +73,31 @@ struct Track: Codable, Hashable, Identifiable {
         case dt, duration
         case alia, alias
         case tns, fee, mv, no, cd, noCopyrightRcmd, pc, privilege
+        // Kumone's own key, kept with a saved queue; not a service field.
+        case programID = "kumoneProgramId"
+        case radioID = "kumoneRadioId"
+    }
+
+    init(id: Int, name: String, artists: [ArtistRef], album: AlbumRef, durationMS: Int,
+         alias: [String] = [], transNames: [String] = [], fee: Int = 0, mvID: Int = 0,
+         trackNo: Int = 0, disc: String? = nil, noCopyright: Bool = false, isCloud: Bool = false,
+         embeddedPrivilege: TrackPrivilege? = nil, programID: Int? = nil, radioID: Int? = nil) {
+        self.id = id
+        self.name = name
+        self.artists = artists
+        self.album = album
+        self.durationMS = durationMS
+        self.alias = alias
+        self.transNames = transNames
+        self.fee = fee
+        self.mvID = mvID
+        self.trackNo = trackNo
+        self.disc = disc
+        self.noCopyright = noCopyright
+        self.isCloud = isCloud
+        self.embeddedPrivilege = embeddedPrivilege
+        self.programID = programID
+        self.radioID = radioID
     }
 
     init(from decoder: Decoder) throws {
@@ -90,6 +122,8 @@ struct Track: Codable, Hashable, Identifiable {
             && (try? c.decodeNil(forKey: .noCopyrightRcmd)) == false
         isCloud = c.contains(.pc) && (try? c.decodeNil(forKey: .pc)) == false
         embeddedPrivilege = try? c.decode(TrackPrivilege.self, forKey: .privilege)
+        programID = try? c.decode(Int.self, forKey: .programID)
+        radioID = try? c.decode(Int.self, forKey: .radioID)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -108,6 +142,18 @@ struct Track: Codable, Hashable, Identifiable {
         if isCloud { try c.encode([String: String](), forKey: .pc) }
         if noCopyright { try c.encode([String: String](), forKey: .noCopyrightRcmd) }
         try c.encodeIfPresent(embeddedPrivilege, forKey: .privilege)
+        try c.encodeIfPresent(programID, forKey: .programID)
+        try c.encodeIfPresent(radioID, forKey: .radioID)
+    }
+
+    /// A podcast episode rather than a song.
+    var isProgram: Bool { programID != nil }
+
+    /// The podcast page an episode's radio links open; nil for songs and for
+    /// episodes saved before the podcast was recorded.
+    var podcastRadioID: Int? {
+        guard isProgram, let radioID, radioID > 0 else { return nil }
+        return radioID
     }
 }
 

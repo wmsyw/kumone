@@ -1,4 +1,3 @@
-#if os(macOS)
 import Accelerate
 import AudioToolbox
 import AVFoundation
@@ -71,17 +70,28 @@ enum PlaybackEngineEvent: Sendable {
 ///   which the main thread queries synchronously.
 /// - `events` is a single-consumer AsyncStream; the continuation is only
 ///   yielded to from `queue`.
-/// - `queue` never blocks on the main thread, so `queue.sync` from
-///   @MainActor callers (PlayerService) cannot deadlock.
+/// - `queue` never blocks on the main thread — but it *can* block on the
+///   render thread: `AVAudioPlayerNode.stop()`/`play()` and `engine.start()`
+///   wait for an IO cycle that never comes while the output device is down
+///   (a locked screen is enough). So the main thread never `queue.sync`s:
+///   commands are `async`, and everything that answers goes through
+///   `handoff` (`EngineQueueHandoff`), which waits a bounded time for the
+///   answer, withdraws the work if it does not come, and falls back to the
+///   last value it read. Off the main thread those calls stay plain `sync`.
 final class PlaybackEngine: @unchecked Sendable {
 
     let events: AsyncStream<PlaybackEngineEvent>
 
     /// The user's volume. Lives on `masterMixer` — *after* the limiter — see
     /// `connectMasterChainLocked` for why that side of it.
+    ///
+    /// The getter answers from a mirror rather than the queue: it is the value
+    /// the caller last set, which is what the queue would have said anyway
+    /// once it got round to it.
     var outputVolume: Float {
-        get { queue.sync { userOutputVolume } }
+        get { outputVolumeMirror.withLock { $0 } }
         set {
+            outputVolumeMirror.withLock { $0 = newValue }
             queue.async {
                 self.userOutputVolume = newValue
                 self.applyMasterVolumeLocked()
@@ -91,7 +101,20 @@ final class PlaybackEngine: @unchecked Sendable {
 
     // MARK: - Private state (all confined to `queue`)
 
-    private let queue = DispatchQueue(label: "app.kumone.playback-engine")
+    private let queue: DispatchQueue
+    /// The main thread's only way to wait on `queue`; see `EngineQueueHandoff`.
+    private let handoff: EngineQueueHandoff
+    private let outputVolumeMirror = OSAllocatedUnfairLock<Float>(initialState: 1)
+    /// The last answers the main thread got, for when the queue cannot answer
+    /// in time. Written on whichever side learns the value first: the queue
+    /// when a getter runs, the caller when it already knows (a loaded file's
+    /// duration). Only ever a fallback — no decision is made from it.
+    private let readMirror = OSAllocatedUnfairLock(initialState: ReadMirror())
+    private struct ReadMirror {
+        var positions: [Deck: TimeInterval] = [:]
+        var durations: [Deck: TimeInterval] = [:]
+        var gains = (a: DeckGainSnapshot(), b: DeckGainSnapshot())
+    }
     private let engine = AVAudioEngine()
     private let eventContinuation: AsyncStream<PlaybackEngineEvent>.Continuation
 
@@ -104,6 +127,13 @@ final class PlaybackEngine: @unchecked Sendable {
     /// override flips `AVAudioUnitEffect.bypass`, never the topology.
     private let masterLimiter = DeckChain.makeMasterLimiter()
     private let masterMixer = AVAudioMixerNode()
+    #if os(iOS)
+    /// The listener's 音效 equalizer (`DeckChain.makeUserEqualizer`), in front
+    /// of the limiter so a boost meets the ceiling. iOS only: macOS has no
+    /// sound-effect setting. Wired for the life of the engine like every other
+    /// node; a flat preset bypasses it.
+    private let userEqualizer = DeckChain.makeUserEqualizer()
+    #endif
     /// Whether the limiter is doing anything. Off, the node is bypassed *and*
     /// the ceiling's −1 dB compensation comes off with it, so the whole master
     /// path is byte-identical to the pre-limiter player.
@@ -588,6 +618,9 @@ final class PlaybackEngine: @unchecked Sendable {
     // MARK: - Init
 
     init() {
+        let queue = DispatchQueue(label: "app.kumone.playback-engine")
+        self.queue = queue
+        handoff = EngineQueueHandoff(queue: queue)
         var continuation: AsyncStream<PlaybackEngineEvent>.Continuation!
         events = AsyncStream { continuation = $0 }
         eventContinuation = continuation
@@ -622,6 +655,9 @@ final class PlaybackEngine: @unchecked Sendable {
         engine.mainMixerNode.outputVolume = 1
         engine.attach(masterLimiter)
         engine.attach(masterMixer)
+        #if os(iOS)
+        engine.attach(userEqualizer)
+        #endif
 
         // Wire all three chains once, before the engine ever starts — the graph
         // is immutable from here on (see graphFormat).
@@ -672,10 +708,24 @@ final class PlaybackEngine: @unchecked Sendable {
     /// used only to size this deck's bent-rate headroom pad. Nil — no analysis
     /// yet — means no pad: see `LoudnessCompensation.timePitchPadDB` for why
     /// the unknown case errs the opposite way from the boost guard.
+    ///
+    /// Only the file is opened here, on the caller's thread — that is the part
+    /// that can fail and the part that knows the duration. Putting it on the
+    /// deck is handed to the engine queue: the reset that clears the deck
+    /// stops its player node, and `AVAudioPlayerNode.stop()` waits for the
+    /// render thread, which on a device that is not running (a locked screen)
+    /// does not come. Everything the caller does with the deck next is queued
+    /// behind this, so it still sees the file loaded.
     func loadFile(at url: URL, on deck: Deck, trimDB: Double = 0,
                   peakDBFS: Double? = nil) throws -> TimeInterval {
-        try queue.sync {
-            let file = try AVAudioFile(forReading: url)
+        let file = try AVAudioFile(forReading: url)
+        let fileFormat = file.processingFormat
+        let duration = Double(file.length) / fileFormat.sampleRate
+        readMirror.withLock {
+            $0.positions[deck] = 0
+            $0.durations[deck] = duration
+        }
+        queue.async { [self] in
             let state = deckStates[deck]!
             // Re-loading a deck invalidates any plan that involves it: the
             // plan's timeline belongs to the material being replaced. Cancel
@@ -692,7 +742,6 @@ final class PlaybackEngine: @unchecked Sendable {
                 forPeakDBFS: peakDBFS, afterTrimDB: trimDB,
                 masterLimiterActive: masterLimiterActive)
             journalRetiredPadLocked(state, deck: deck, peakDBFS: peakDBFS, trimDB: trimDB)
-            let fileFormat = file.processingFormat
             if fileFormat.sampleRate == graphFormat.sampleRate,
                fileFormat.channelCount == graphFormat.channelCount {
                 state.source = .file(file)
@@ -708,8 +757,8 @@ final class PlaybackEngine: @unchecked Sendable {
             returnToServiceLocked(state)
             trace.record(.scheduleSegment, state.traceDeck, .loadFile,
                          0, Double(state.generation))
-            return Double(file.length) / fileFormat.sampleRate
         }
+        return duration
     }
 
     /// Hook a feeder's chunk delivery into the deck's buffer bookkeeping —
@@ -759,6 +808,10 @@ final class PlaybackEngine: @unchecked Sendable {
     /// file path if that ever changes.
     func startStreaming(from remote: URL, formatHint: String?, writingTo partURL: URL,
                         on deck: Deck, trimDB: Double = 0) {
+        readMirror.withLock {
+            $0.positions[deck] = 0
+            $0.durations[deck] = nil
+        }
         queue.async {
             let state = self.deckStates[deck]!
             self.invalidateTransitionLocked(touching: deck)
@@ -1102,12 +1155,23 @@ final class PlaybackEngine: @unchecked Sendable {
         }
     }
 
+    /// Bounded on the main thread (`EngineQueueHandoff`): while the queue is
+    /// stuck behind the render thread this answers the last position it read,
+    /// which is also where the audio is — nothing is rendering.
     func position(of deck: Deck) -> TimeInterval {
-        queue.sync { reportedPositionLocked(deck) }
+        handoff.ask(fallback: readMirror.withLock { $0.positions[deck] ?? 0 }) { [self] in
+            let position = reportedPositionLocked(deck)
+            readMirror.withLock { $0.positions[deck] = position }
+            return position
+        }
     }
 
     func duration(of deck: Deck) -> TimeInterval? {
-        queue.sync { durationLocked(deckStates[deck]!) }
+        handoff.ask(fallback: readMirror.withLock { $0.durations[deck] }) { [self] in
+            let duration = durationLocked(deckStates[deck]!)
+            readMirror.withLock { $0.durations[deck] = duration }
+            return duration
+        }
     }
 
     /// Stop and fully reset the deck (volume, rate, EQ back to neutral).
@@ -1127,6 +1191,28 @@ final class PlaybackEngine: @unchecked Sendable {
                 self.resetDeckLocked(state)
             }
             // Keep the engine running (cheap, and restart is not free).
+        }
+    }
+
+    /// Stops all decks and halts `AVAudioEngine` so `AVPlayer` can own the
+    /// macOS output route (required for AirPods Spatial Audio when AutoMix is off).
+    func suspendForExternalPlayer() {
+        queue.async {
+            self.pauseDrain?.cancel()
+            self.pauseDrain = nil
+            self.cancelTransitionLocked()
+            for state in self.deckStates.values {
+                self.resetDeckLocked(state)
+            }
+            self.parkSegmentLocked()
+            self.isPaused = false
+            if self.engine.isRunning {
+                self.engine.pause()
+            }
+            self.engine.stop()
+            #if os(macOS)
+            self.removeOverloadListenerLocked()
+            #endif
         }
     }
 
@@ -1247,11 +1333,16 @@ final class PlaybackEngine: @unchecked Sendable {
     }
 
     /// Test hook: is a pre-rendered segment armed for the pending transition?
-    var hasArmedSegment: Bool { queue.sync { transition?.segment != nil } }
+    /// Bounded on the main thread; a queue that cannot answer reads as "no".
+    var hasArmedSegment: Bool {
+        handoff.ask(fallback: false) { [self] in transition?.segment != nil }
+    }
 
     /// Why the last `armTransitionSegment` offer was declined, or nil if it was
     /// taken. Same read-back shape as `hasArmedSegment`.
-    var lastSegmentDecline: SegmentDecline? { queue.sync { segmentDecline } }
+    var lastSegmentDecline: SegmentDecline? {
+        handoff.ask(fallback: nil) { [self] in segmentDecline }
+    }
 
     /// Test hook: is a pre-rendered segment currently carrying the hand-over?
     /// The phase a test has to wait for before it can say anything about the
@@ -1360,7 +1451,7 @@ final class PlaybackEngine: @unchecked Sendable {
     }
 
     func deckGains() -> (a: DeckGainSnapshot, b: DeckGainSnapshot) {
-        queue.sync {
+        handoff.ask(fallback: readMirror.withLock { $0.gains }) { [self] in
             let live = transition
             func snapshot(_ deck: Deck) -> DeckGainSnapshot {
                 let state = deckStates[deck]!
@@ -1374,7 +1465,9 @@ final class PlaybackEngine: @unchecked Sendable {
                     padCeilingDB: state.padCeilingDB,
                     inTransition: live.map { $0.from == deck || $0.to == deck } ?? false)
             }
-            return (snapshot(.a), snapshot(.b))
+            let gains = (a: snapshot(.a), b: snapshot(.b))
+            readMirror.withLock { $0.gains = gains }
+            return gains
         }
     }
 
@@ -1406,10 +1499,13 @@ final class PlaybackEngine: @unchecked Sendable {
     ///
     /// `block` runs on a real-time audio thread: it must not allocate, lock or
     /// hop actors, and it must not call back into the engine.
+    ///
+    /// Installed on the queue, not while the caller waits: replacing a tap
+    /// removes the old one, and `removeTap` waits for its in-flight callback.
     func setOutputSampleSink(_ block: (@Sendable (AVAudioPCMBuffer) -> Void)?) {
-        queue.sync {
-            outputSampleSink = block
-            installOutputSampleSinkLocked()
+        queue.async {
+            self.outputSampleSink = block
+            self.installOutputSampleSinkLocked()
         }
     }
 
@@ -1477,15 +1573,28 @@ final class PlaybackEngine: @unchecked Sendable {
     /// Withdraw speculative preparation without stopping a deck whose audio
     /// has already started. Check and teardown share the engine queue so a
     /// transition tick cannot start the incoming deck between the two.
+    ///
+    /// The caller waits for the *check* only. The teardown follows it in the
+    /// same queue turn — nothing can start the deck between them — but runs
+    /// after the caller has its answer, because resetting the deck stops its
+    /// player node, which waits for the render thread. That wait is what used
+    /// to freeze the main thread here when the output device was not running.
+    ///
+    /// False also when the queue could not answer in time (on the main
+    /// thread, `EngineQueueHandoff`): the deck is then left exactly as it was,
+    /// which is what every caller already does with "started" — keep the
+    /// prepared track and try again later.
     @discardableResult
     func discardPreparedDeck(_ deck: Deck) -> Bool {
-        queue.sync {
+        handoff.ask(fallback: false) { [self] in
             guard let state = deckStates[deck], !state.isPlaying,
                   transition.map({ $0.phase == .waiting && $0.to == deck }) ?? true
             else { return false }
-            cancelTransitionLocked()
-            resetDeckLocked(state)
             return true
+        } then: { [self] discard in
+            guard discard else { return }
+            cancelTransitionLocked()
+            resetDeckLocked(deckStates[deck]!)
         }
     }
 
@@ -1530,8 +1639,12 @@ final class PlaybackEngine: @unchecked Sendable {
     /// other words: whether the seam is already audible, or committed to a
     /// clock time nothing can politely take back. Same read-back shape as
     /// `hasPendingTransition`.
+    ///
+    /// A queue that cannot answer in time reads as "not started", so a "next"
+    /// press falls through to an ordinary advance, which is queued behind
+    /// whatever is holding the engine up.
     var handOverStarted: Bool {
-        queue.sync { transition.map { $0.phase != .waiting } ?? false }
+        handoff.ask(fallback: false) { [self] in transition.map { $0.phase != .waiting } ?? false }
     }
 
     /// Bring a still-waiting hand-over forward to *now*.
@@ -1548,9 +1661,12 @@ final class PlaybackEngine: @unchecked Sendable {
     /// forward: no plan, one that has already started, or a track with less
     /// runway left than the guard. The caller then does whatever it would have
     /// done without this.
+    ///
+    /// Also false, with the plan untouched, when the queue could not answer in
+    /// time (main thread only; see `EngineQueueHandoff`).
     @discardableResult
     func startHandOverNow(fade: TimeInterval = 1.2) -> Bool {
-        queue.sync {
+        handoff.ask(fallback: false) { [self] in
             guard let tr = transition, tr.phase == .waiting else { return false }
             let from = deckStates[tr.from]!
             guard let duration = durationLocked(from) else { return false }
@@ -1664,7 +1780,12 @@ final class PlaybackEngine: @unchecked Sendable {
     /// the pre-limiter topology underneath us.
     private func connectMasterChainLocked() {
         engine.mainMixerNode.outputVolume = 1
+        #if os(iOS)
+        engine.connect(engine.mainMixerNode, to: userEqualizer, format: nil)
+        engine.connect(userEqualizer, to: masterLimiter, format: nil)
+        #else
         engine.connect(engine.mainMixerNode, to: masterLimiter, format: nil)
+        #endif
         engine.connect(masterLimiter, to: masterMixer, format: nil)
         engine.connect(masterMixer, to: engine.outputNode, format: nil)
         masterLimiter.bypass = !masterLimiterActive
@@ -1867,6 +1988,17 @@ final class PlaybackEngine: @unchecked Sendable {
             ? userOutputVolume * DeckChain.masterCeilingTrimGain
             : userOutputVolume
     }
+
+    #if os(iOS)
+    /// Apply the listener's sound effect (iOS 音效) to everything the engine
+    /// plays. Parameter writes only — the node is always wired — so this is
+    /// safe mid-song and mid-hand-over.
+    func setUserEqualizer(_ parameters: SoundEffectParameters) {
+        queue.async {
+            DeckChain.configureUserEqualizer(self.userEqualizer, parameters)
+        }
+    }
+    #endif
 
     /// Turn the master limiter on or off (`AutoMixOverrides.enableMasterLimiter`).
     ///
@@ -2888,6 +3020,9 @@ final class PlaybackEngine: @unchecked Sendable {
             if node === engine.mainMixerNode { return "mainMixer" }
             if node === masterLimiter { return "limiter" }
             if node === masterMixer { return "masterMixer" }
+            #if os(iOS)
+            if node === userEqualizer { return "userEQ" }
+            #endif
             if node === engine.outputNode { return "output" }
             if node === segmentState.player { return "segPlayer" }
             for (deck, state) in deckStates {
@@ -3076,6 +3211,19 @@ final class PlaybackEngine: @unchecked Sendable {
     /// exists for is the one about the *off* state — "nothing was recorded" has
     /// no other observable form.
     var traceEntryCountForTesting: Int { queue.sync { trace.total } }
+
+    /// Test hook: occupy the engine queue until `gate` is signalled (or
+    /// `limit` passes) — the queue as it is while `AVAudioPlayerNode.stop()`
+    /// or `play()` waits for a render cycle from an output device that is not
+    /// running. Lets the main-thread contract (`EngineQueueHandoff`) be tested
+    /// on a machine whose audio device does render.
+    func stallQueueForTesting(until gate: DispatchSemaphore, limit: TimeInterval = 5) {
+        queue.async { _ = gate.wait(timeout: .now() + limit) }
+    }
+
+    /// Test hook: whether a main-thread wait has run out and the queue has not
+    /// caught up since.
+    var queueIsStalledForTesting: Bool { handoff.isStalled }
 
     /// Test hook: write a deck's fader through the real writer, so the
     /// resurrection sentinel can be exercised on a deck the tests have taken
@@ -5658,4 +5806,3 @@ final class PlaybackEngine: @unchecked Sendable {
         if isPaused, pauseDrain == nil, engine.isRunning { engine.pause() }
     }
 }
-#endif

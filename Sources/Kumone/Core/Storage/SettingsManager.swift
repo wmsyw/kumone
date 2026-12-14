@@ -1,4 +1,9 @@
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+import Combine
 
 enum AudioQuality: String, CaseIterable, Identifiable {
     case standard
@@ -43,13 +48,25 @@ enum AppAppearance: String, CaseIterable, Identifiable {
         }
     }
 
-    var colorScheme: ColorScheme? {
+    #if os(macOS)
+    /// `NSApp.appearance` for the setting; nil follows the system.
+    var nsAppearance: NSAppearance? {
         switch self {
         case .auto: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+    #else
+    /// The window's `overrideUserInterfaceStyle` for the setting.
+    var userInterfaceStyle: UIUserInterfaceStyle {
+        switch self {
+        case .auto: return .unspecified
         case .light: return .light
         case .dark: return .dark
         }
     }
+    #endif
 }
 
 /// What to show above Japanese lyrics.
@@ -118,11 +135,14 @@ final class SettingsManager: ObservableObject {
     /// the key the same way.
     enum Keys {
         static let quality = "settings.audioQuality"
+        static let downloadQuality = "settings.downloadQuality"
+        static let downloadFromSources = "settings.downloadFromSources"
         static let appearance = "settings.appearance"
         static let nowPlayingMode = "settings.nowPlayingMode"
         static let landscapeNowPlayingStyle = "settings.landscapeNowPlayingStyle"
         static let openAlbumOnArtworkClick = "settings.openAlbumOnArtworkClick"
         static let swipeToComments = "settings.swipeToComments"
+        static let hapticsEnabled = "settings.hapticsEnabled"
         static let showTranslation = "settings.showLyricsTranslation"
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
         static let annotation = "settings.lyricsAnnotation"
@@ -131,16 +151,22 @@ final class SettingsManager: ObservableObject {
         static let fmMode = "settings.fmMode"
         static let unblock = "settings.enableUnblock"
         static let unblockSources = "settings.enabledUnblockSources"
+        /// Device-local, not synced: it names custom sources only this
+        /// device has.
+        static let audioSourceOrder = "settings.audioSourceOrder"
         static let autoCheckUpdates = "settings.autoCheckUpdates"
         static let desktopLyrics = "settings.showDesktopLyrics"
-        #if os(macOS)
-        static let menuBarPlayer = "settings.showMenuBarPlayer"
+        static let showHotSearch = "settings.showHotSearch"
+        static let lyricsFontScale = "settings.lyricsFontScale"
         static let automix = "settings.automixEnabled"
         static let automixTransitions = "settings.automixTransitions"
         static let automixOrder = "settings.automixOrder"
-        static let automixStems = "settings.automixStems"
         static let loudnessCompensation = "settings.loudnessCompensation"
         static let audioCacheLimit = "settings.audioCacheLimit"
+        #if os(macOS)
+        static let menuBarPlayer = "settings.showMenuBarPlayer"
+        static let spatialAudioPlayback = "settings.spatialAudioPlayback"
+        static let automixStems = "settings.automixStems"
         static let outputDevice = "settings.outputDeviceUID"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
@@ -152,6 +178,9 @@ final class SettingsManager: ObservableObject {
         #if os(iOS)
         static let soundEffectPreset = "settings.soundEffectPreset"
         static let customEqualizerGains = "settings.customEqualizerGains"
+        static let showExploreTab = "settings.showExploreTab"
+        static let showFMTab = "settings.showFMTab"
+        static let showSearchTab = "settings.showSearchTab"
         #endif
     }
 
@@ -159,11 +188,31 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(audioQuality.rawValue, forKey: Keys.quality) }
     }
 
+    /// The quality downloads ask for; nil follows `audioQuality` (#256).
+    @Published var downloadQuality: AudioQuality? {
+        didSet { UserDefaults.standard.set(downloadQuality?.rawValue ?? "", forKey: Keys.downloadQuality) }
+    }
+
+    var effectiveDownloadQuality: AudioQuality { downloadQuality ?? audioQuality }
+
+    /// A song the service won't let download comes from the enabled audio
+    /// sources instead, when unblocking is on (#256).
+    @Published var downloadFromSources: Bool {
+        didSet { UserDefaults.standard.set(downloadFromSources, forKey: Keys.downloadFromSources) }
+    }
+
+    var canDownloadFromSources: Bool { downloadFromSources && canResolveUnblockedTracks }
+
     static let audioCacheSizeRangeMB = 100...10_000
     static let audioCacheSizeStepMB = 100
 
     /// Use locally stored audio files before resolving a remote source and
-    /// retain completed remote playback for future requests.
+    /// retain completed remote playback for future requests. The 歌曲缓存
+    /// switch on both platforms, one key for both. Off, downloads still play
+    /// and existing cache is kept (clearing is separate), but nothing is read
+    /// from it or added to it. On macOS the engine still needs local files
+    /// while it plays; `EngineAudioCache` keeps those as temporary files and
+    /// removes them once playback is done with them.
     @Published var enableAudioCache: Bool {
         didSet { UserDefaults.standard.set(enableAudioCache, forKey: Keys.enableAudioCache) }
     }
@@ -223,6 +272,12 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(swipeToComments, forKey: Keys.swipeToComments) }
     }
 
+    /// Light taps on iPhone: opening now playing, the dismiss threshold,
+    /// play / pause, skip and like (#215). On by default.
+    @Published var hapticsEnabled: Bool {
+        didSet { UserDefaults.standard.set(hapticsEnabled, forKey: Keys.hapticsEnabled) }
+    }
+
     @Published var showLyricsTranslation: Bool {
         didSet { UserDefaults.standard.set(showLyricsTranslation, forKey: Keys.showTranslation) }
     }
@@ -257,6 +312,8 @@ final class SettingsManager: ObservableObject {
     }
 
     /// Built-in third-party sources eligible for gray-track resolution.
+    /// Custom sources keep their own switch (`CustomSourceStore`), since
+    /// this set syncs to devices that do not have them.
     @Published var enabledAudioSourceIDs: Set<AudioSourceID> {
         didSet {
             UserDefaults.standard.set(
@@ -266,20 +323,57 @@ final class SettingsManager: ObservableObject {
         }
     }
 
+    /// The order unblock asks sources in, built-in and custom
+    /// (`custom:<id>`) alike. Sources missing from it follow in default
+    /// order; see `AudioSourceOrdering.effectiveOrder`.
+    @Published var audioSourceOrder: [AudioSourceID] {
+        didSet {
+            UserDefaults.standard.set(audioSourceOrder.map(\.rawValue), forKey: Keys.audioSourceOrder)
+        }
+    }
+
     var canResolveUnblockedTracks: Bool {
-        enableUnblock && !enabledAudioSourceIDs.isEmpty
+        enableUnblock && (!enabledAudioSourceIDs.isEmpty || CustomSourceStore.shared.hasEnabledSources)
+    }
+
+    /// The 热搜 list on the search page; off hides it (#101).
+    @Published var showHotSearch: Bool {
+        didSet { UserDefaults.standard.set(showHotSearch, forKey: Keys.showHotSearch) }
+    }
+
+    nonisolated static let lyricsFontScaleRange = 0.8...1.6
+
+    /// `value` within `lyricsFontScaleRange`; 1 for a value that is no number.
+    nonisolated static func normalizedLyricsFontScale(_ value: Double) -> Double {
+        guard value.isFinite else { return 1 }
+        return min(max(value, lyricsFontScaleRange.lowerBound), lyricsFontScaleRange.upperBound)
+    }
+
+    /// Multiplier on the now-playing lyrics' text size, 1 as designed (#187).
+    @Published var lyricsFontScale: Double {
+        didSet {
+            let normalized = Self.normalizedLyricsFontScale(lyricsFontScale)
+            guard normalized == lyricsFontScale else {
+                lyricsFontScale = normalized
+                return
+            }
+            UserDefaults.standard.set(lyricsFontScale, forKey: Keys.lyricsFontScale)
+        }
     }
 
     /// Floating desktop lyrics window (LyricsX-style).
     @Published var showDesktopLyrics: Bool {
         didSet { UserDefaults.standard.set(showDesktopLyrics, forKey: Keys.desktopLyrics) }
     }
-    #if os(macOS)
 
     /// The AutoMix master switch. Off means no per-track analysis at all, and
     /// every sub-setting below is inert. Opt-in: AutoMix costs CPU (analysis),
     /// sometimes network (the order's candidates) and sometimes GPU (stems),
-    /// so it does not turn itself on. macOS-only for now (spec §7).
+    /// so it does not turn itself on.
+    ///
+    /// On iOS it also picks the player: on, playback moves from `AVPlayer` to
+    /// the dual-deck engine (`AutoMixPlaybackBackend`); off, iOS keeps its
+    /// `AVPlayer` path exactly as it was (#222).
     @Published var automixEnabled: Bool {
         didSet { UserDefaults.standard.set(automixEnabled, forKey: Keys.automix) }
     }
@@ -302,13 +396,6 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(automixOrderEnabled, forKey: Keys.automixOrder) }
     }
 
-    /// Let a hand-over separate stems on the GPU. Real money in heat and
-    /// battery, and it needs a model on disk, so it is opt-in on top of
-    /// opt-in; without it every gesture plays its whole-mix form.
-    @Published var automixStemsEnabled: Bool {
-        didSet { UserDefaults.standard.set(automixStemsEnabled, forKey: Keys.automixStems) }
-    }
-
     /// Even out mastering loudness differences between songs, so the next
     /// track does not arrive several dB louder. Needs AutoMix's per-track
     /// analysis, so it is inert while AutoMix is off.
@@ -317,6 +404,25 @@ final class SettingsManager: ObservableObject {
             UserDefaults.standard.set(loudnessCompensationEnabled,
                                       forKey: Keys.loudnessCompensation)
         }
+    }
+    #if os(macOS)
+
+    /// Play through the system `AVPlayer` instead of the AutoMix engine while
+    /// AutoMix is off, so macOS can attach AirPods Spatial Audio (#179). Opt-in:
+    /// the engine path keeps gapless hand-overs and is what everyone gets by
+    /// default. Ignored while AutoMix is on, which needs the engine.
+    @Published var spatialAudioPlaybackEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(spatialAudioPlaybackEnabled,
+                                      forKey: Keys.spatialAudioPlayback)
+        }
+    }
+
+    /// Let a hand-over separate stems on the GPU. Real money in heat and
+    /// battery, and it needs a model on disk, so it is opt-in on top of
+    /// opt-in; without it every gesture plays its whole-mix form.
+    @Published var automixStemsEnabled: Bool {
+        didSet { UserDefaults.standard.set(automixStemsEnabled, forKey: Keys.automixStems) }
     }
 
     /// Audio cache LRU limit in bytes; 0 = unlimited. AudioCache reads the
@@ -344,11 +450,11 @@ final class SettingsManager: ObservableObject {
 
     static let mainWindowAmbientBackgroundIntensityRange = 0.5...1.5
 
-    #if os(macOS)
     /// Default song-cache ceiling, shared with `AudioCache` so the two cannot
-    /// disagree about what "unset" means.
+    /// disagree about what "unset" means. iOS sizes `EngineAudioCache` from its
+    /// own cache settings instead (see `AutoMixPlaybackBackend`), and only
+    /// reads this as the value before that first sizing.
     nonisolated static let defaultAudioCacheLimit: Int64 = 2_147_483_648  // 2 GB
-    #endif
 
     /// Artwork-tinted overlay on the main app interface.
     @Published var showMainWindowAmbientBackground: Bool {
@@ -371,6 +477,22 @@ final class SettingsManager: ObservableObject {
     }
 
     #if os(iOS)
+    /// Tab bar (#110): the 精选 tab. 推荐 and 我的 always show.
+    @Published var showExploreTab: Bool {
+        didSet { UserDefaults.standard.set(showExploreTab, forKey: Keys.showExploreTab) }
+    }
+
+    /// Tab bar (#110): the 漫游 (personal FM) tab.
+    @Published var showFMTab: Bool {
+        didSet { UserDefaults.standard.set(showFMTab, forKey: Keys.showFMTab) }
+    }
+
+    /// Tab bar (#110): search as a tab of its own, as before. Off leaves
+    /// search to be reached from within the other tabs.
+    @Published var showSearchTab: Bool {
+        didSet { UserDefaults.standard.set(showSearchTab, forKey: Keys.showSearchTab) }
+    }
+
     @Published var soundEffectPreset: SoundEffectPreset {
         didSet {
             UserDefaults.standard.set(soundEffectPreset.rawValue, forKey: Keys.soundEffectPreset)
@@ -436,7 +558,9 @@ final class SettingsManager: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         audioQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
-        enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
+        downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(AudioQuality.init)
+        downloadFromSources = defaults.flag(Keys.downloadFromSources, default: true)
+        enableAudioCache = defaults.flag(Keys.enableAudioCache, default: true)
         // A size somebody chose stays chosen; the untouched default becomes automatic.
         audioCacheAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
             ?? (defaults.object(forKey: Keys.audioCacheSizeMB) as? Int).map { $0 == AudioCache.defaultMaximumSizeMB } ?? true
@@ -449,34 +573,42 @@ final class SettingsManager: ObservableObject {
         nowPlayingMode = defaults.string(forKey: Keys.nowPlayingMode).flatMap(NowPlayingMode.init) ?? .immersive
         landscapeNowPlayingStyle = defaults.string(forKey: Keys.landscapeNowPlayingStyle)
             .flatMap(LandscapeNowPlayingStyle.init) ?? .classic
-        openAlbumOnArtworkClick = defaults.object(forKey: Keys.openAlbumOnArtworkClick) as? Bool ?? true
-        swipeToComments = defaults.object(forKey: Keys.swipeToComments) as? Bool ?? true
-        showLyricsTranslation = defaults.object(forKey: Keys.showTranslation) as? Bool ?? true
+        openAlbumOnArtworkClick = defaults.flag(Keys.openAlbumOnArtworkClick, default: true)
+        swipeToComments = defaults.flag(Keys.swipeToComments, default: true)
+        hapticsEnabled = defaults.flag(Keys.hapticsEnabled, default: true)
+        showLyricsTranslation = defaults.flag(Keys.showTranslation, default: true)
         // Carry over the old on/off romaji toggle for anyone who had it on.
         lyricsAnnotation = defaults.string(forKey: Keys.annotation).flatMap(LyricsAnnotation.init)
             ?? (defaults.bool(forKey: Keys.showRomaji) ? .romaji : .off)
-        verbatimLyrics = defaults.object(forKey: Keys.verbatimLyrics) as? Bool ?? true
-        enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? true
+        verbatimLyrics = defaults.flag(Keys.verbatimLyrics, default: true)
+        enableUnblock = defaults.flag(Keys.unblock, default: true)
         if let rawSourceIDs = defaults.stringArray(forKey: Keys.unblockSources) {
-            enabledAudioSourceIDs = Set(rawSourceIDs.compactMap(AudioSourceID.init))
+            enabledAudioSourceIDs = Set(rawSourceIDs.compactMap(AudioSourceID.init).filter(\.isBuiltIn))
         } else {
-            enabledAudioSourceIDs = Set(AudioSourceID.allCases)
+            enabledAudioSourceIDs = Set(AudioSourceID.builtIns)
         }
-        autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
-        showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
-        #if os(macOS)
-        automixEnabled = defaults.object(forKey: Keys.automix) as? Bool ?? false
+        audioSourceOrder = (defaults.stringArray(forKey: Keys.audioSourceOrder) ?? [])
+            .compactMap(AudioSourceID.init(rawValue:))
+        autoCheckUpdates = defaults.flag(Keys.autoCheckUpdates, default: true)
+        showDesktopLyrics = defaults.flag(Keys.desktopLyrics, default: false)
+        showHotSearch = defaults.flag(Keys.showHotSearch, default: true)
+        lyricsFontScale = Self.normalizedLyricsFontScale(
+            defaults.object(forKey: Keys.lyricsFontScale) as? Double ?? 1)
+        automixEnabled = defaults.flag(Keys.automix, default: false)
         automixTransitionsEnabled =
-            defaults.object(forKey: Keys.automixTransitions) as? Bool ?? true
-        automixOrderEnabled = defaults.object(forKey: Keys.automixOrder) as? Bool ?? false
-        automixStemsEnabled = defaults.object(forKey: Keys.automixStems) as? Bool ?? false
+            defaults.flag(Keys.automixTransitions, default: true)
+        automixOrderEnabled = defaults.flag(Keys.automixOrder, default: false)
         loudnessCompensationEnabled =
-            defaults.object(forKey: Keys.loudnessCompensation) as? Bool ?? true
+            defaults.flag(Keys.loudnessCompensation, default: true)
+        #if os(macOS)
+        spatialAudioPlaybackEnabled =
+            defaults.flag(Keys.spatialAudioPlayback, default: false)
+        automixStemsEnabled = defaults.flag(Keys.automixStems, default: false)
         audioCacheLimit = (defaults.object(forKey: Keys.audioCacheLimit) as? Int64)
             ?? Self.defaultAudioCacheLimit
         outputDeviceUID = defaults.string(forKey: Keys.outputDevice) ?? ""
         #endif
-        desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
+        desktopLyricsCentered = defaults.flag(Keys.desktopLyricsCentered, default: false)
         showMainWindowAmbientBackground = defaults.object(
             forKey: Keys.mainWindowAmbientBackground
         ) as? Bool ?? true
@@ -488,11 +620,23 @@ final class SettingsManager: ObservableObject {
             Self.mainWindowAmbientBackgroundIntensityRange.upperBound
         )
         #if os(iOS)
+        showExploreTab = defaults.flag(Keys.showExploreTab, default: true)
+        showFMTab = defaults.flag(Keys.showFMTab, default: true)
+        showSearchTab = defaults.flag(Keys.showSearchTab, default: true)
         soundEffectPreset = SoundEffectPreferences.preset(
             from: defaults, key: Keys.soundEffectPreset)
         customEqualizerGains = SoundEffectPreferences.customConfiguration(
             from: defaults, key: Keys.customEqualizerGains).gains
         publishSoundEffectParameters()
         #endif
+    }
+}
+
+private extension UserDefaults {
+    /// A stored Bool, or `fallback` when unset. Unlike `object(forKey:) as? Bool`
+    /// it also reads launch-argument values (`-settings.x NO` arrives as a
+    /// string), which `bool(forKey:)` parses.
+    func flag(_ key: String, default fallback: Bool) -> Bool {
+        object(forKey: key) == nil ? fallback : bool(forKey: key)
     }
 }

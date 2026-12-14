@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 
 // The stateful half of the AutoMix queue-reorder mode
@@ -675,12 +674,22 @@ final class QueueOrderSelector {
             try Task.checkCancellation()
             failureReason = "download failed"
             let local = try await EngineAudioCache.shared.download(from: remote, key: key)
-            try Task.checkCancellation()
-            failureReason = "analysis failed"
-            let analyzed = try await TrackAnalyzer.analyzeInBackground(fileAt: local)
-            try Task.checkCancellation()
-            await AnalysisStore.shared.storeAnalysis(analyzed, for: key)
-            return .analyzed(analyzed)
+            // With the song cache off the audio was only ever wanted for this
+            // analysis: it goes as soon as that is done (or abandoned), and
+            // the analysis stays in `AnalysisStore` like any other.
+            let discardIfTemporary = { await EngineAudioCache.shared.discardTemporaryFile(local) }
+            do {
+                try Task.checkCancellation()
+                failureReason = "analysis failed"
+                let analyzed = try await TrackAnalyzer.analyzeInBackground(fileAt: local)
+                try Task.checkCancellation()
+                await AnalysisStore.shared.storeAnalysis(analyzed, for: key)
+                await discardIfTemporary()
+                return .analyzed(analyzed)
+            } catch {
+                await discardIfTemporary()
+                throw error
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -701,4 +710,3 @@ extension Duration {
         return Double(parts.seconds) * 1000 + Double(parts.attoseconds) / 1e15
     }
 }
-#endif

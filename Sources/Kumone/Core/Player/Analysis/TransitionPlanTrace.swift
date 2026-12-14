@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 
 // A decision ledger for `TransitionPlanner.plan`.
@@ -52,9 +51,9 @@ public struct PlanGate: Sendable, Equatable {
         /// Unlike every other stage this one *can* end a pair's hand-over:
         /// `standDown` returns a gapless seam and `restrained` takes the
         /// beat-match off the table. So `passed` here means "the layer did not
-        /// stand this pair down", and the class is in `detail`. Absent
-        /// entirely while `intentEnabled` is false, which is every shipped
-        /// decision.
+        /// stand this pair down", and the class is in `detail`. While
+        /// `intentEnabled` is false — every shipped decision — the only gate
+        /// here is `albumSequential`, the front-door album rule (#263).
         case intent
         /// The beat-match rule proper: tempo confidence through out point.
         case beatMatch
@@ -177,4 +176,3 @@ public struct PlanTrace: Sendable {
         shadowGates.first { !$0.passed && $0.stage != .barUpgrade && $0.stage != .structure }
     }
 }
-#endif
