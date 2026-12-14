@@ -363,6 +363,13 @@ generate_app_intents_metadata() {
           [ -f "$dump" ] && echo "$dump" >> "$list"
         done
       fi
+      # Swift Build names that whole-module dump after the target
+      # (<target>.swiftconstvalues); the native build system next to it.
+      if [ ! -s "$list" ]; then
+        for dump in "$dir/$1.swiftconstvalues"; do
+          [ -f "$dump" ] && echo "$dump" >> "$list"
+        done
+      fi
       if [ -s "$list" ]; then
         echo "$list"
         return 0
